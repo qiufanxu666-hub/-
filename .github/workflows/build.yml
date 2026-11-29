@@ -1,0 +1,103 @@
+name: Build SplitScreen
+
+# 直接推 zip 到仓库也能跑：workflow 会先把仓库里的 *.zip 解压出来再编译
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  THEOS: /opt/theos
+
+jobs:
+  build:
+    # macos-14 已于 2026-11-02 被 GitHub 退役（会报 "configuration is not supported"）
+    # macos-15 为 arm64 标准跑机，免费可用；若将来也退役，改成 macos-26 即可
+    runs-on: macos-15
+
+    steps:
+      - name: 拉取仓库
+        uses: actions/checkout@v4
+
+      - name: 解压工程（仓库里是整包 zip 的情况）
+        run: |
+          set -eo pipefail
+          PROJ="$RUNNER_TEMP/proj"
+          rm -rf "$PROJ"
+          mkdir -p "$PROJ"
+
+          if ls "$GITHUB_WORKSPACE"/*.zip >/dev/null 2>&1; then
+            for z in "$GITHUB_WORKSPACE"/*.zip; do
+              echo "→ 解压 $z"
+              unzip -oq "$z" -d "$PROJ"
+            done
+          else
+            echo "→ 仓库里没有 zip，直接用仓库源码"
+            cp -R "$GITHUB_WORKSPACE"/. "$PROJ"/
+            rm -rf "$PROJ/.git"
+          fi
+
+          # 有些系统打的 zip 会多套一层同名目录，自动往下找到含 Makefile 的那一层
+          if [ ! -f "$PROJ/Makefile" ]; then
+            MK=$(find "$PROJ" -maxdepth 3 -name Makefile -print -quit || true)
+            if [ -n "$MK" ]; then
+              PROJ="$(dirname "$MK")"
+              echo "→ zip 多套了一层，工程实际在 $PROJ"
+            fi
+          fi
+
+          if [ ! -f "$PROJ/Makefile" ]; then
+            echo "::error::解压后找不到 Makefile，请确认 zip 里是完整工程"
+            ls -laR "$PROJ" | head -50
+            exit 1
+          fi
+
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          echo "工程目录：$PROJ"
+          ls -la "$PROJ"
+
+      - name: 安装编译依赖
+        run: |
+          brew install xz dpkg make
+          # ldid 在 arm64 上偶尔要走 procursus 的 tap
+          brew install ldid || brew install ProcursusTeam/ldid/ldid
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: 拉取 Theos
+        run: |
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+
+      - name: 编译 rootful
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -eo pipefail
+          make clean || true
+          make package FINALPACKAGE=1
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          for f in packages/*.deb; do
+            cp "$f" "$GITHUB_WORKSPACE/out/$(basename "${f%.deb}")_rootful.deb"
+          done
+
+      - name: 编译 rootless
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -eo pipefail
+          make clean
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          for f in packages/*.deb; do
+            cp "$f" "$GITHUB_WORKSPACE/out/$(basename "${f%.deb}")_rootless.deb"
+          done
+
+      - name: 检查产物
+        run: |
+          ls -la "$GITHUB_WORKSPACE/out" || {
+            echo "::error::没有生成任何 deb"; exit 1;
+          }
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: SplitScreen
+          path: out/*
+          if-no-files-found: error
