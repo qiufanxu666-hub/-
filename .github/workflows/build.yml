@@ -1,4 +1,4 @@
-name: Build SplitScreen
+name: Build FloatApp
 
 # 直接推 zip 到仓库也能跑：workflow 会先把仓库里的 *.zip 解压出来再编译
 on:
@@ -8,8 +8,7 @@ on:
 
 jobs:
   build:
-    # macos-14 已于 2026-11-02 被 GitHub 退役（会报 "configuration is not supported"）
-    # macos-15 为 arm64 标准跑机；将来若退役，改成 macos-26
+    # macos-14 已于 2026-11-02 被 GitHub 退役；macos-15 为 arm64 标准跑机
     runs-on: macos-15
 
     steps:
@@ -56,14 +55,12 @@ jobs:
       - name: 安装编译依赖
         run: |
           brew install xz dpkg make
-          # ldid 在 arm64 上偶尔要走 procursus 的 tap
           brew install ldid || brew install ProcursusTeam/ldid/ldid
           echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
 
       - name: 拉取 Theos
         run: |
           set -eo pipefail
-          # 不能用 /opt/theos：跑机没有 /opt 写权限
           THEOS="$RUNNER_TEMP/theos"
           echo "THEOS=$THEOS" >> "$GITHUB_ENV"
           rm -rf "$THEOS"
@@ -102,6 +99,6 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: SplitScreen
+          name: FloatApp
           path: out/*
           if-no-files-found: error
