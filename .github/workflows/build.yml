@@ -6,14 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-env:
-  # 不要用 /opt/theos：跑机没有 /opt 的写权限，会 Permission denied
-  THEOS: ${{ runner.temp }}/theos
-
 jobs:
   build:
     # macos-14 已于 2026-11-02 被 GitHub 退役（会报 "configuration is not supported"）
-    # macos-15 为 arm64 标准跑机，免费可用；若将来也退役，改成 macos-26 即可
+    # macos-15 为 arm64 标准跑机；将来若退役，改成 macos-26
     runs-on: macos-15
 
     steps:
@@ -67,10 +63,13 @@ jobs:
       - name: 拉取 Theos
         run: |
           set -eo pipefail
+          # 不能用 /opt/theos：跑机没有 /opt 写权限
+          THEOS="$RUNNER_TEMP/theos"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
           rm -rf "$THEOS"
           git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          test -d "$THEOS/makefiles" || { echo "::error::Theos 克隆不完整"; exit 1; }
           echo "Theos 就位：$THEOS"
-          ls "$THEOS/makefiles" >/dev/null
 
       - name: 编译 rootful
         working-directory: ${{ env.PROJ }}
