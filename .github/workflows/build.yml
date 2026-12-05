@@ -7,33 +7,65 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    # 原配置 macos-14 已经被 GitHub 下线，任务会在 1 秒内被 cancel
+    # 用 macos-15（Apple Silicon，自带 Xcode 16.x）
+    # 需要 Intel 镜像可用 macos-15-intel（macos-13/14 均已下线）
+    runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcode-select -p
+          sw_vers
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
       - name: Generate Xcode project
-        run: xcodegen generate
+        run: |
+          ls -la
+          test -f project.yml || test -f project.yaml || { echo "缺少 project.yml，XcodeGen 无法生成工程"; exit 1; }
+          xcodegen generate
+          ls -la
 
       - name: Build (unsigned)
         run: |
+          set -o pipefail
           xcodebuild -project ArenaFPS.xcodeproj \
             -scheme ArenaFPS \
             -configuration Release \
+            -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_ENTITLEMENTS="" PROVISIONING_PROFILE_SPECIFIER="" \
             build
 
       - name: Package IPA
         run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release-iphoneos/ArenaFPS.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "找不到 $APP_PATH，构建产物列表："
+            find build/Build/Products -maxdepth 2 -name "*.app" || true
+            exit 1
+          fi
+          rm -rf Payload ArenaFPS.ipa
           mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/ArenaFPS.app Payload/
+          cp -R "$APP_PATH" Payload/
+          # 未签名包去掉 _CodeSignature，避免安装时报签名异常
+          rm -rf Payload/ArenaFPS.app/_CodeSignature
           zip -qr ArenaFPS.ipa Payload
+          ls -lh ArenaFPS.ipa
+          unzip -l ArenaFPS.ipa | head -n 20
 
       - uses: actions/upload-artifact@v4
         with:
           name: ArenaFPS-ipa
           path: ArenaFPS.ipa
+          if-no-files-found: error
+          retention-days: 14
