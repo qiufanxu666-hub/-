@@ -7,65 +7,119 @@ on:
 
 jobs:
   build:
-    # 原配置 macos-14 已经被 GitHub 下线，任务会在 1 秒内被 cancel
-    # 用 macos-15（Apple Silicon，自带 Xcode 16.x）
-    # 需要 Intel 镜像可用 macos-15-intel（macos-13/14 均已下线）
+    # macos-14 已被 GitHub 下线，macos-15 是当前可用的 Apple Silicon 镜像（自带 Xcode 16）
     runs-on: macos-15
     timeout-minutes: 30
+    env:
+      APP_NAME: ArenaFPS
     steps:
       - uses: actions/checkout@v4
 
       - name: Show toolchain
         run: |
+          sw_vers
           xcodebuild -version
           xcode-select -p
-          sw_vers
+
+      - name: Prepare project
+        run: |
+          set -e
+          ROOT="$GITHUB_WORKSPACE"
+
+          if [ -f "$ROOT/project.yml" ]; then
+            # 仓库根目录本身就是工程
+            PROJ="$ROOT"
+          else
+            # 仓库里放的是工程压缩包，先找一个包含 project.yml 的 zip
+            ZIP=""
+            for z in "$ROOT"/*.zip; do
+              [ -f "$z" ] || continue
+              unzip -l "$z" > /tmp/zip_list.txt 2>/dev/null || true
+              if grep -q "project.yml" /tmp/zip_list.txt; then
+                ZIP="$z"
+                break
+              fi
+            done
+
+            if [ -z "$ZIP" ]; then
+              echo "仓库里既没有 project.yml，也没有包含 project.yml 的 zip。当前文件："
+              find "$ROOT" -maxdepth 2 -type f -not -path "*/.git/*" | sort
+              exit 1
+            fi
+
+            echo "解压：$ZIP"
+            unzip -qo "$ZIP" -d "$ROOT"
+
+            find "$ROOT" -maxdepth 4 -name project.yml -not -path "$ZIP" > /tmp/spec_list.txt
+            SPEC="$(sed -n '1p' /tmp/spec_list.txt)"
+            if [ -z "$SPEC" ]; then
+              echo "压缩包里没有 project.yml"
+              exit 1
+            fi
+            PROJ="$(dirname "$SPEC")"
+          fi
+
+          echo "工程目录：$PROJ"
+          echo "PROJ_DIR=$PROJ" >> "$GITHUB_ENV"
+          ls -la "$PROJ"
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          brew install xcodegen
+          xcodegen --version
 
       - name: Generate Xcode project
+        working-directory: ${{ env.PROJ_DIR }}
         run: |
-          ls -la
-          test -f project.yml || test -f project.yaml || { echo "缺少 project.yml，XcodeGen 无法生成工程"; exit 1; }
+          set -e
           xcodegen generate
-          ls -la
+          ls -la "${{ env.APP_NAME }}.xcodeproj"
+          xcodebuild -list -project "${{ env.APP_NAME }}.xcodeproj"
 
       - name: Build (unsigned)
+        working-directory: ${{ env.PROJ_DIR }}
         run: |
-          set -o pipefail
-          xcodebuild -project ArenaFPS.xcodeproj \
-            -scheme ArenaFPS \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_ENTITLEMENTS="" PROVISIONING_PROFILE_SPECIFIER="" \
-            build
+          set -e
+          COMMON_ARGS="-project ${{ env.APP_NAME }}.xcodeproj -configuration Release -sdk iphoneos -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= CODE_SIGN_ENTITLEMENTS= PROVISIONING_PROFILE_SPECIFIER="
+
+          xcodebuild -list -project "${{ env.APP_NAME }}.xcodeproj" > /tmp/xcode_list.txt 2>&1 || true
+          sed -n '/Schemes:/,$p' /tmp/xcode_list.txt > /tmp/scheme_list.txt
+
+          if grep -q "${{ env.APP_NAME }}" /tmp/scheme_list.txt; then
+            echo "使用 scheme 构建"
+            xcodebuild $COMMON_ARGS -scheme "${{ env.APP_NAME }}" \
+              -destination 'generic/platform=iOS' build
+          else
+            # XcodeGen 没有生成 scheme 时退回 target 构建
+            echo "未找到 scheme，使用 target 构建"
+            xcodebuild $COMMON_ARGS -target "${{ env.APP_NAME }}" build
+          fi
 
       - name: Package IPA
+        working-directory: ${{ env.PROJ_DIR }}
         run: |
-          set -euo pipefail
-          APP_PATH="build/Build/Products/Release-iphoneos/ArenaFPS.app"
+          set -e
+          APP_PATH="build/Build/Products/Release-iphoneos/${{ env.APP_NAME }}.app"
           if [ ! -d "$APP_PATH" ]; then
-            echo "找不到 $APP_PATH，构建产物列表："
-            find build/Build/Products -maxdepth 2 -name "*.app" || true
+            echo "找不到 $APP_PATH，实际产物如下："
+            find build/Build/Products -maxdepth 2 -name "*.app" 2>/dev/null || true
             exit 1
           fi
+
           rm -rf Payload ArenaFPS.ipa
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          # 未签名包去掉 _CodeSignature，避免安装时报签名异常
-          rm -rf Payload/ArenaFPS.app/_CodeSignature
+          # 未签名包去掉残留签名目录，避免部分工具安装时校验失败
+          rm -rf "Payload/${{ env.APP_NAME }}.app/_CodeSignature"
           zip -qr ArenaFPS.ipa Payload
+
           ls -lh ArenaFPS.ipa
-          unzip -l ArenaFPS.ipa | head -n 20
+          unzip -l ArenaFPS.ipa > /tmp/ipa_list.txt
+          sed -n '1,15p' /tmp/ipa_list.txt
 
       - uses: actions/upload-artifact@v4
         with:
           name: ArenaFPS-ipa
-          path: ArenaFPS.ipa
+          path: ${{ env.PROJ_DIR }}/ArenaFPS.ipa
           if-no-files-found: error
           retention-days: 14
