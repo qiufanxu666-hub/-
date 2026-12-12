@@ -23,47 +23,102 @@ jobs:
       KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
 
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Locate project root and validate source
+      # Supports both layouts:
+      # 1) Sources/ and project.yml are already in the repository root.
+      # 2) The repository contains only RangeStrike-PathFix.zip (or another RangeStrike*.zip).
+      - name: Prepare source tree (extract ZIP when necessary)
+        id: source
         shell: bash
         run: |
           set -euo pipefail
+
           ROOT=""
           if [[ -f "$GITHUB_WORKSPACE/project.yml" && -d "$GITHUB_WORKSPACE/Sources" ]]; then
             ROOT="$GITHUB_WORKSPACE"
+            echo "Found source tree directly in repository root."
           else
-            while IFS= read -r SPEC; do
-              CANDIDATE="$(dirname "$SPEC")"
-              if [[ -d "$CANDIDATE/Sources" ]]; then ROOT="$CANDIDATE"; break; fi
-            done < <(find "$GITHUB_WORKSPACE" -maxdepth 6 -type f -name project.yml -not -path '*/.git/*' | sort)
-          fi
-          if [[ -z "$ROOT" ]]; then
-            echo 'ERROR: Could not find a project.yml with a sibling Sources directory.'
-            echo 'Repository tree (first 250 entries):'
-            find "$GITHUB_WORKSPACE" -maxdepth 5 -print | head -250
-            exit 1
-          fi
-          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
-          cd "$ROOT"
-          shopt -s nullglob
-          SWIFT_FILES=(Sources/*.swift)
-          if (( ${#SWIFT_FILES[@]} == 0 )); then
-            echo "ERROR: No Swift files found in $ROOT/Sources"
-            find . -maxdepth 3 -type f -print | sort
-            exit 1
-          fi
-          echo "Project root: $ROOT"
-          echo "Swift source files: ${#SWIFT_FILES[@]}"
-          printf '  %s\n' "${SWIFT_FILES[@]}"
-          xcodebuild -version
-          swiftc -frontend -parse "${SWIFT_FILES[@]}"
-          plutil -lint Sources/Info.plist
-          plutil -lint Resources/PrivacyInfo.xcprivacy
+            ARCHIVE=""
+            for candidate in \
+              "$GITHUB_WORKSPACE/RangeStrike-PathFix.zip" \
+              "$GITHUB_WORKSPACE/RangeStrike-GitHub-Ready.zip" \
+              "$GITHUB_WORKSPACE/RangeStrike-Fixed.zip" \
+              "$GITHUB_WORKSPACE/RangeStrike-Source.zip"; do
+              if [[ -f "$candidate" ]]; then ARCHIVE="$candidate"; break; fi
+            done
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+            if [[ -z "$ARCHIVE" ]]; then
+              while IFS= read -r candidate; do
+                ARCHIVE="$candidate"
+                break
+              done < <(find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -iname 'RangeStrike*.zip' -not -path '*/.git/*' | sort)
+            fi
+
+            if [[ -z "$ARCHIVE" ]]; then
+              echo "ERROR: No project.yml/Sources tree and no RangeStrike*.zip archive found."
+              echo "Repository files:"
+              find "$GITHUB_WORKSPACE" -maxdepth 5 -type f -not -path '*/.git/*' -print | sort | head -300
+              exit 1
+            fi
+
+            echo "Extracting source archive: $ARCHIVE"
+            unzip -t "$ARCHIVE"
+            EXTRACT_DIR="$RUNNER_TEMP/rangestrike-source"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+
+            while IFS= read -r spec; do
+              candidate_root="$(dirname "$spec")"
+              if [[ -d "$candidate_root/Sources" ]]; then
+                ROOT="$candidate_root"
+                break
+              fi
+            done < <(find "$EXTRACT_DIR" -maxdepth 9 -type f -name project.yml | sort)
+          fi
+
+          if [[ -z "$ROOT" ]]; then
+            echo "ERROR: ZIP extraction completed, but no project.yml with a sibling Sources directory was found."
+            echo "Extracted files (first 300):"
+            find "${EXTRACT_DIR:-$GITHUB_WORKSPACE}" -maxdepth 7 -print | sort | head -300
+            exit 1
+          fi
+
+          cd "$ROOT"
+          SWIFT_FILES=()
+          while IFS= read -r source_file; do
+            SWIFT_FILES+=("$source_file")
+          done < <(find Sources -maxdepth 1 -type f -name '*.swift' | sort)
+
+          if [[ ${#SWIFT_FILES[@]} -eq 0 ]]; then
+            echo "ERROR: Found project root '$ROOT', but Sources contains no .swift files."
+            find "$ROOT" -maxdepth 4 -type f -print | sort
+            exit 1
+          fi
+
+          test -f project.yml
+          test -f Sources/Info.plist
+          test -f Resources/PrivacyInfo.xcprivacy
+          test -d Assets.xcassets
+
+          echo "Resolved project root: $ROOT"
+          echo "Swift source count: ${#SWIFT_FILES[@]}"
+          printf '  %s\n' "${SWIFT_FILES[@]}"
+          echo "project_root=$ROOT" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+
+          swiftc -frontend -parse "${SWIFT_FILES[@]}"
+          plutil -lint Sources/Info.plist Resources/PrivacyInfo.xcprivacy
+
+      - name: Select Xcode and install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen --version
 
       - name: Generate Xcode project
         shell: bash
@@ -71,6 +126,7 @@ jobs:
           set -euo pipefail
           cd "$PROJECT_ROOT"
           xcodegen generate --spec project.yml
+          test -d RangeStrike.xcodeproj
 
       - name: Show build schemes
         shell: bash
@@ -105,17 +161,28 @@ jobs:
             echo "profile_name=$PROFILE_NAME" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "Signing secrets are not configured; producing an unsigned IPA container."
+            echo "Signing secrets not configured; the workflow will produce an unsigned IPA container."
           fi
 
       - name: Archive signed app
         if: steps.signing.outputs.enabled == 'true'
         shell: bash
+        env:
+          PROFILE_NAME: ${{ steps.signing.outputs.profile_name }}
         run: |
           set -euo pipefail
           cd "$PROJECT_ROOT"
           mkdir -p build
-          xcodebuild archive -project RangeStrike.xcodeproj -scheme RangeStrike -configuration Release -destination 'generic/platform=iOS' -archivePath "$PROJECT_ROOT/build/RangeStrike.xcarchive" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Apple Distribution' PROVISIONING_PROFILE_SPECIFIER='${{ steps.signing.outputs.profile_name }}' DEVELOPMENT_TEAM="$IOS_TEAM_ID"
+          xcodebuild archive \
+            -project RangeStrike.xcodeproj \
+            -scheme RangeStrike \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PROJECT_ROOT/build/RangeStrike.xcarchive" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY='Apple Distribution' \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
+            DEVELOPMENT_TEAM="$IOS_TEAM_ID"
 
       - name: Export signed IPA
         if: steps.signing.outputs.enabled == 'true'
@@ -127,10 +194,25 @@ jobs:
           cat > build/ExportOptions.plist <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict><key>method</key><string>ad-hoc</string><key>signingStyle</key><string>manual</string><key>teamID</key><string>${IOS_TEAM_ID}</string><key>provisioningProfiles</key><dict><key>com.rangestrike.mobile</key><string>${{ steps.signing.outputs.profile_name }}</string></dict></dict></plist>
+          <plist version="1.0"><dict>
+            <key>method</key><string>ad-hoc</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>teamID</key><string>${IOS_TEAM_ID}</string>
+            <key>provisioningProfiles</key><dict>
+              <key>com.rangestrike.mobile</key><string>${{ steps.signing.outputs.profile_name }}</string>
+            </dict>
+          </dict></plist>
           PLIST
-          xcodebuild -exportArchive -archivePath build/RangeStrike.xcarchive -exportPath build/export -exportOptionsPlist build/ExportOptions.plist
-          cp build/export/*.ipa build/RangeStrike-signed.ipa
+          xcodebuild -exportArchive \
+            -archivePath build/RangeStrike.xcarchive \
+            -exportPath build/export \
+            -exportOptionsPlist build/ExportOptions.plist
+          IPA_FILES=(build/export/*.ipa)
+          if [[ ! -f "${IPA_FILES[0]}" ]]; then
+            echo "ERROR: Xcode export completed but did not create an IPA."
+            exit 1
+          fi
+          cp "${IPA_FILES[0]}" build/RangeStrike-signed.ipa
 
       - name: Archive unsigned app
         if: steps.signing.outputs.enabled != 'true'
@@ -139,21 +221,29 @@ jobs:
           set -euo pipefail
           cd "$PROJECT_ROOT"
           mkdir -p build
-          xcodebuild archive -project RangeStrike.xcodeproj -scheme RangeStrike -configuration Release -destination 'generic/platform=iOS' -archivePath "$PROJECT_ROOT/build/RangeStrike.xcarchive" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+          xcodebuild archive \
+            -project RangeStrike.xcodeproj \
+            -scheme RangeStrike \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PROJECT_ROOT/build/RangeStrike.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
           APP_PATH="build/RangeStrike.xcarchive/Products/Applications/RangeStrike.app"
           test -d "$APP_PATH"
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/RangeStrike.app
           cd build
           /usr/bin/zip -qry RangeStrike-unsigned.ipa Payload
+          test -f RangeStrike-unsigned.ipa
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: RangeStrike-iOS-${{ github.run_number }}
           path: |
-            ${{ env.PROJECT_ROOT }}/build/*.ipa
-            ${{ env.PROJECT_ROOT }}/build/RangeStrike.xcarchive
+            ${{ steps.source.outputs.project_root }}/build/*.ipa
+            ${{ steps.source.outputs.project_root }}/build/RangeStrike.xcarchive
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
