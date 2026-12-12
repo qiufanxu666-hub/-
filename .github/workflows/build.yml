@@ -2,9 +2,9 @@ name: RangeStrike iOS Build
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -26,23 +26,58 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Select Xcode and install XcodeGen
-        run: |
-          xcodebuild -version
-          brew install xcodegen
-          xcodegen --version
-
-      - name: Validate source and app metadata
+      - name: Locate project root and validate source
+        shell: bash
         run: |
           set -euo pipefail
-          swiftc -frontend -parse Sources/*.swift
-          plutil -lint Sources/Info.plist Resources/PrivacyInfo.xcprivacy
+          ROOT=""
+          if [[ -f "$GITHUB_WORKSPACE/project.yml" && -d "$GITHUB_WORKSPACE/Sources" ]]; then
+            ROOT="$GITHUB_WORKSPACE"
+          else
+            while IFS= read -r SPEC; do
+              CANDIDATE="$(dirname "$SPEC")"
+              if [[ -d "$CANDIDATE/Sources" ]]; then ROOT="$CANDIDATE"; break; fi
+            done < <(find "$GITHUB_WORKSPACE" -maxdepth 6 -type f -name project.yml -not -path '*/.git/*' | sort)
+          fi
+          if [[ -z "$ROOT" ]]; then
+            echo 'ERROR: Could not find a project.yml with a sibling Sources directory.'
+            echo 'Repository tree (first 250 entries):'
+            find "$GITHUB_WORKSPACE" -maxdepth 5 -print | head -250
+            exit 1
+          fi
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+          cd "$ROOT"
+          shopt -s nullglob
+          SWIFT_FILES=(Sources/*.swift)
+          if (( ${#SWIFT_FILES[@]} == 0 )); then
+            echo "ERROR: No Swift files found in $ROOT/Sources"
+            find . -maxdepth 3 -type f -print | sort
+            exit 1
+          fi
+          echo "Project root: $ROOT"
+          echo "Swift source files: ${#SWIFT_FILES[@]}"
+          printf '  %s\n' "${SWIFT_FILES[@]}"
+          xcodebuild -version
+          swiftc -frontend -parse "${SWIFT_FILES[@]}"
+          plutil -lint Sources/Info.plist
+          plutil -lint Resources/PrivacyInfo.xcprivacy
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
 
       - name: Generate Xcode project
-        run: xcodegen generate --spec project.yml
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          xcodegen generate --spec project.yml
 
       - name: Show build schemes
-        run: xcodebuild -list -project RangeStrike.xcodeproj
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          xcodebuild -list -project RangeStrike.xcodeproj
 
       - name: Configure signing certificate (optional)
         id: signing
@@ -75,56 +110,36 @@ jobs:
 
       - name: Archive signed app
         if: steps.signing.outputs.enabled == 'true'
+        shell: bash
         run: |
           set -euo pipefail
+          cd "$PROJECT_ROOT"
           mkdir -p build
-          xcodebuild archive \
-            -project RangeStrike.xcodeproj \
-            -scheme RangeStrike \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -archivePath "$GITHUB_WORKSPACE/build/RangeStrike.xcarchive" \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY='Apple Distribution' \
-            PROVISIONING_PROFILE_SPECIFIER='${{ steps.signing.outputs.profile_name }}' \
-            DEVELOPMENT_TEAM="$IOS_TEAM_ID"
+          xcodebuild archive -project RangeStrike.xcodeproj -scheme RangeStrike -configuration Release -destination 'generic/platform=iOS' -archivePath "$PROJECT_ROOT/build/RangeStrike.xcarchive" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Apple Distribution' PROVISIONING_PROFILE_SPECIFIER='${{ steps.signing.outputs.profile_name }}' DEVELOPMENT_TEAM="$IOS_TEAM_ID"
 
       - name: Export signed IPA
         if: steps.signing.outputs.enabled == 'true'
+        shell: bash
         run: |
           set -euo pipefail
+          cd "$PROJECT_ROOT"
           mkdir -p build/export
           cat > build/ExportOptions.plist <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>method</key><string>ad-hoc</string>
-            <key>signingStyle</key><string>manual</string>
-            <key>teamID</key><string>${IOS_TEAM_ID}</string>
-            <key>provisioningProfiles</key><dict>
-              <key>com.rangestrike.mobile</key><string>${{ steps.signing.outputs.profile_name }}</string>
-            </dict>
-          </dict></plist>
+          <plist version="1.0"><dict><key>method</key><string>ad-hoc</string><key>signingStyle</key><string>manual</string><key>teamID</key><string>${IOS_TEAM_ID}</string><key>provisioningProfiles</key><dict><key>com.rangestrike.mobile</key><string>${{ steps.signing.outputs.profile_name }}</string></dict></dict></plist>
           PLIST
-          xcodebuild -exportArchive \
-            -archivePath build/RangeStrike.xcarchive \
-            -exportPath build/export \
-            -exportOptionsPlist build/ExportOptions.plist
+          xcodebuild -exportArchive -archivePath build/RangeStrike.xcarchive -exportPath build/export -exportOptionsPlist build/ExportOptions.plist
           cp build/export/*.ipa build/RangeStrike-signed.ipa
 
       - name: Archive unsigned app
         if: steps.signing.outputs.enabled != 'true'
+        shell: bash
         run: |
           set -euo pipefail
+          cd "$PROJECT_ROOT"
           mkdir -p build
-          xcodebuild archive \
-            -project RangeStrike.xcodeproj \
-            -scheme RangeStrike \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -archivePath "$GITHUB_WORKSPACE/build/RangeStrike.xcarchive" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO
+          xcodebuild archive -project RangeStrike.xcodeproj -scheme RangeStrike -configuration Release -destination 'generic/platform=iOS' -archivePath "$PROJECT_ROOT/build/RangeStrike.xcarchive" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
           APP_PATH="build/RangeStrike.xcarchive/Products/Applications/RangeStrike.app"
           test -d "$APP_PATH"
           mkdir -p build/Payload
@@ -137,8 +152,8 @@ jobs:
         with:
           name: RangeStrike-iOS-${{ github.run_number }}
           path: |
-            build/*.ipa
-            build/RangeStrike.xcarchive
+            ${{ env.PROJECT_ROOT }}/build/*.ipa
+            ${{ env.PROJECT_ROOT }}/build/RangeStrike.xcarchive
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
