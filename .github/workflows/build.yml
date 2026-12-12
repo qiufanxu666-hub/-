@@ -1,0 +1,144 @@
+name: RangeStrike iOS Build
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    name: Build RangeStrike for iOS
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+      IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+      IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+      IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+      KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Select Xcode and install XcodeGen
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen --version
+
+      - name: Validate source and app metadata
+        run: |
+          set -euo pipefail
+          swiftc -frontend -parse Sources/*.swift
+          plutil -lint Sources/Info.plist Resources/PrivacyInfo.xcprivacy
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Show build schemes
+        run: xcodebuild -list -project RangeStrike.xcodeproj
+
+      - name: Configure signing certificate (optional)
+        id: signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${IOS_CERTIFICATE_BASE64}" && -n "${IOS_PROVISIONING_PROFILE_BASE64}" && -n "${IOS_TEAM_ID}" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            CERT_PATH="$RUNNER_TEMP/distribution.p12"
+            PROFILE_PATH="$RUNNER_TEMP/profile.mobileprovision"
+            KEYCHAIN_PATH="$RUNNER_TEMP/rangestrike.keychain-db"
+            echo "$IOS_CERTIFICATE_BASE64" | base64 -D > "$CERT_PATH"
+            echo "$IOS_PROVISIONING_PROFILE_BASE64" | base64 -D > "$PROFILE_PATH"
+            security create-keychain -p "${KEYCHAIN_PASSWORD:-temporary-password}" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "${KEYCHAIN_PASSWORD:-temporary-password}" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$IOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k "${KEYCHAIN_PASSWORD:-temporary-password}" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH"
+            mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+            security cms -D -i "$PROFILE_PATH" > "$RUNNER_TEMP/profile.plist"
+            PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print UUID' "$RUNNER_TEMP/profile.plist")
+            PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print Name' "$RUNNER_TEMP/profile.plist")
+            cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+            echo "profile_name=$PROFILE_NAME" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets are not configured; producing an unsigned IPA container."
+          fi
+
+      - name: Archive signed app
+        if: steps.signing.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild archive \
+            -project RangeStrike.xcodeproj \
+            -scheme RangeStrike \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$GITHUB_WORKSPACE/build/RangeStrike.xcarchive" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY='Apple Distribution' \
+            PROVISIONING_PROFILE_SPECIFIER='${{ steps.signing.outputs.profile_name }}' \
+            DEVELOPMENT_TEAM="$IOS_TEAM_ID"
+
+      - name: Export signed IPA
+        if: steps.signing.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p build/export
+          cat > build/ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>ad-hoc</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>teamID</key><string>${IOS_TEAM_ID}</string>
+            <key>provisioningProfiles</key><dict>
+              <key>com.rangestrike.mobile</key><string>${{ steps.signing.outputs.profile_name }}</string>
+            </dict>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath build/RangeStrike.xcarchive \
+            -exportPath build/export \
+            -exportOptionsPlist build/ExportOptions.plist
+          cp build/export/*.ipa build/RangeStrike-signed.ipa
+
+      - name: Archive unsigned app
+        if: steps.signing.outputs.enabled != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild archive \
+            -project RangeStrike.xcodeproj \
+            -scheme RangeStrike \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$GITHUB_WORKSPACE/build/RangeStrike.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+          APP_PATH="build/RangeStrike.xcarchive/Products/Applications/RangeStrike.app"
+          test -d "$APP_PATH"
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/RangeStrike.app
+          cd build
+          /usr/bin/zip -qry RangeStrike-unsigned.ipa Payload
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RangeStrike-iOS-${{ github.run_number }}
+          path: |
+            build/*.ipa
+            build/RangeStrike.xcarchive
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
