@@ -42,6 +42,7 @@ jobs:
           else
             ARCHIVE=""
             for candidate in \
+              "$GITHUB_WORKSPACE/RangeStrike-BattleRoyale-Phase10.zip" \
               "$GITHUB_WORKSPACE/RangeStrike-PathFix.zip" \
               "$GITHUB_WORKSPACE/RangeStrike-GitHub-Ready.zip" \
               "$GITHUB_WORKSPACE/RangeStrike-Fixed.zip" \
@@ -158,7 +159,34 @@ jobs:
             PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print UUID' "$RUNNER_TEMP/profile.plist")
             PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print Name' "$RUNNER_TEMP/profile.plist")
             cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+            PROFILE_APPID=$(/usr/libexec/PlistBuddy -c 'Print Entitlements:application-identifier' "$RUNNER_TEMP/profile.plist")
+            PROFILE_BUNDLE_ID="${PROFILE_APPID#*.}"
+            EXPECTED_BUNDLE_ID="com.rangestrike.mobile"
+            echo "Profile name: $PROFILE_NAME"
+            echo "Profile app id: $PROFILE_APPID"
+            if [[ "$PROFILE_BUNDLE_ID" != "$EXPECTED_BUNDLE_ID" && "$PROFILE_BUNDLE_ID" != "*" ]]; then
+              echo "ERROR: Provisioning profile is for '$PROFILE_BUNDLE_ID' but the project Bundle ID is '$EXPECTED_BUNDLE_ID'."
+              exit 1
+            fi
+            # Choose the export method from the profile itself instead of assuming ad-hoc.
+            if /usr/libexec/PlistBuddy -c 'Print ProvisionedDevices' "$RUNNER_TEMP/profile.plist" >/dev/null 2>&1; then
+              if /usr/libexec/PlistBuddy -c 'Print Entitlements:get-task-allow' "$RUNNER_TEMP/profile.plist" 2>/dev/null | grep -qi true; then
+                EXPORT_METHOD="development"
+              else
+                EXPORT_METHOD="ad-hoc"
+              fi
+              echo "Profile lists these provisioned devices (your iPhone UDID must be among them):"
+              /usr/libexec/PlistBuddy -c 'Print ProvisionedDevices' "$RUNNER_TEMP/profile.plist" | sed -n '2,$p' | sed '$d' | sed 's/^ *//' | head -100
+            elif /usr/libexec/PlistBuddy -c 'Print ProvisionsAllDevices' "$RUNNER_TEMP/profile.plist" 2>/dev/null | grep -qi true; then
+              EXPORT_METHOD="enterprise"
+            else
+              EXPORT_METHOD="app-store"
+              echo "WARNING: profile has no device list; the exported IPA is an App Store build and cannot be sideloaded."
+            fi
+            echo "Export method: $EXPORT_METHOD"
             echo "profile_name=$PROFILE_NAME" >> "$GITHUB_OUTPUT"
+            echo "export_method=$EXPORT_METHOD" >> "$GITHUB_OUTPUT"
+            echo "profile_uuid=$PROFILE_UUID" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "Signing secrets not configured; the workflow will produce an unsigned IPA container."
@@ -173,6 +201,12 @@ jobs:
           set -euo pipefail
           cd "$PROJECT_ROOT"
           mkdir -p build
+          # Development/ad-hoc profiles pair with different certificate types.
+          if [[ "${{ steps.signing.outputs.export_method }}" == "development" ]]; then
+            SIGN_IDENTITY="Apple Development"
+          else
+            SIGN_IDENTITY="Apple Distribution"
+          fi
           xcodebuild archive \
             -project RangeStrike.xcodeproj \
             -scheme RangeStrike \
@@ -180,7 +214,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -archivePath "$PROJECT_ROOT/build/RangeStrike.xcarchive" \
             CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY='Apple Distribution' \
+            CODE_SIGN_IDENTITY="$SIGN_IDENTITY" \
             PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
             DEVELOPMENT_TEAM="$IOS_TEAM_ID"
 
@@ -195,7 +229,7 @@ jobs:
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
-            <key>method</key><string>ad-hoc</string>
+            <key>method</key><string>${{ steps.signing.outputs.export_method }}</string>
             <key>signingStyle</key><string>manual</string>
             <key>teamID</key><string>${IOS_TEAM_ID}</string>
             <key>provisioningProfiles</key><dict>
@@ -213,6 +247,24 @@ jobs:
             exit 1
           fi
           cp "${IPA_FILES[0]}" build/RangeStrike-signed.ipa
+
+      - name: Verify signed IPA
+        if: steps.signing.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT/build"
+          rm -rf verify && mkdir verify
+          unzip -q RangeStrike-signed.ipa -d verify
+          APP="verify/Payload/RangeStrike.app"
+          test -d "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dvv "$APP" 2>&1 | grep -E "Identifier|Authority|TeamIdentifier" || true
+          test -f "$APP/embedded.mobileprovision"
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")
+          echo "IPA bundle id: $BUNDLE_ID"
+          [[ "$BUNDLE_ID" == "com.rangestrike.mobile" ]]
+          echo "Signed IPA verified. It installs only on devices listed in the provisioning profile."
 
       - name: Archive unsigned app
         if: steps.signing.outputs.enabled != 'true'
@@ -236,6 +288,8 @@ jobs:
           cd build
           /usr/bin/zip -qry RangeStrike-unsigned.ipa Payload
           test -f RangeStrike-unsigned.ipa
+          echo "NOTE: RangeStrike-unsigned.ipa is NOT signed and cannot be installed as-is."
+          echo "It must be re-signed (e.g. with your own certificate/profile) before installation."
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
