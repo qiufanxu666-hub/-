@@ -49,6 +49,7 @@ jobs:
 
       - name: Build Unsigned Release App
         run: |
+          set -o pipefail
           xcodebuild \
             -project AetherAgent.xcodeproj \
             -scheme AetherAgent \
@@ -59,7 +60,15 @@ jobs:
             clean build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_IDENTITY=""
+            CODE_SIGNING_IDENTITY="" 2>&1 | tee xcodebuild.log
+
+      - name: Show Exact Errors on Failure
+        if: failure()
+        run: |
+          echo "### 编译错误摘要" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -n -C 2 -E "error:|fatal error:" xcodebuild.log | tail -n 50 | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Package Unsigned IPA
         run: |
