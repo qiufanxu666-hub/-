@@ -1,85 +1,77 @@
-name: Build Unsigned iOS IPA
+name: Build ipa-forge-lite
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
-
-permissions:
-  contents: write
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
 
 jobs:
-  build-ipa:
-    name: Build AetherAgent IPA
-    runs-on: macos-latest
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: ipaforge-ubuntu
+            binary_name: ipaforge
+          - os: windows-latest
+            artifact_name: ipaforge-windows
+            binary_name: ipaforge.exe
+          - os: macos-latest
+            artifact_name: ipaforge-macos
+            binary_name: ipaforge
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract AetherAgent-iOS.zip
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package and dev dependencies
         run: |
-          if [ ! -f "project.yml" ]; then
-            ZIP_FILE=$(find . -maxdepth 2 -name "AetherAgent-iOS*.zip" | head -n 1)
-            if [ -z "$ZIP_FILE" ]; then
-              ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
-            fi
-            if [ -z "$ZIP_FILE" ]; then
-              echo "Error: 未找到源码压缩包 (*.zip) 或 project.yml"
-              exit 1
-            fi
-            echo "Extracting $ZIP_FILE..."
-            unzip -oq "$ZIP_FILE" -d .
-          fi
-          ls -la
-          test -f project.yml
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
 
-      - name: Select Latest Xcode
+      - name: Run tests
+        run: pytest -q
+
+      - name: Build single-file executable with PyInstaller
         run: |
-          XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
-          echo "Using Xcode: $XCODE_APP"
-          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
-          xcodebuild -version
+          pyinstaller --onefile --name ipaforge src/ipaforge/__main__.py
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate Xcode Project
-        run: xcodegen generate
-
-      - name: Build Unsigned Release App
-        run: |
-          set -o pipefail
-          xcodebuild \
-            -project AetherAgent.xcodeproj \
-            -scheme AetherAgent \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            clean build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_IDENTITY="" 2>&1 | tee xcodebuild.log
-
-      - name: Show Exact Errors on Failure
-        if: failure()
-        run: |
-          echo "### 编译错误摘要" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          grep -n -C 2 -E "error:|fatal error:" xcodebuild.log | tail -n 50 | tee -a "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Package Unsigned IPA
-        run: |
-          mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/AetherAgent.app Payload/
-          zip -r AetherAgent-unsigned.ipa Payload
-          rm -rf Payload
-
-      - name: Upload IPA Artifact
+      - name: Upload executable artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherAgent-unsigned-ipa
-          path: AetherAgent-unsigned.ipa
-          retention-days: 30
+          name: ${{ matrix.artifact_name }}
+          path: dist/${{ matrix.binary_name }}
+          if-no-files-found: error
+
+  pack-source:
+    name: Pack source ZIP
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run pack script
+        run: python scripts/pack.py
+
+      - name: Upload ipa-forge-lite.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-forge-lite-source
+          path: ipa-forge-lite.zip
+          if-no-files-found: error
