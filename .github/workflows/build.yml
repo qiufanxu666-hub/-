@@ -1,4 +1,4 @@
-name: Build ipa-forge-lite
+name: Build iOS IPA
 
 on:
   workflow_dispatch:
@@ -9,22 +9,9 @@ on:
       - "v*"
 
 jobs:
-  build:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            artifact_name: ipaforge-ubuntu
-            binary_name: ipaforge
-          - os: windows-latest
-            artifact_name: ipaforge-windows
-            binary_name: ipaforge.exe
-          - os: macos-latest
-            artifact_name: ipaforge-macos
-            binary_name: ipaforge
+  build-ipa:
+    name: Build unsigned IPA (macos-latest)
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
@@ -44,12 +31,12 @@ jobs:
 
           root = Path(".").resolve()
 
-          if (root / "pyproject.toml").is_file():
-              print("Found pyproject.toml at repo root; skipping extraction.")
+          if (root / "project.yml").is_file():
+              print("Found project.yml at repo root; skipping extraction.")
           else:
-              nested = root / "ipa-forge-lite"
-              if (nested / "pyproject.toml").is_file():
-                  print("Found source under ipa-forge-lite/; copying to repo root...")
+              nested = root / "IPAForgeLite-iOS"
+              if (nested / "project.yml").is_file():
+                  print("Found source under IPAForgeLite-iOS/; copying to repo root...")
                   for item in nested.rglob("*"):
                       if not item.is_file():
                           continue
@@ -61,11 +48,11 @@ jobs:
                       shutil.copy2(item, dest)
               else:
                   zips = sorted(root.glob("*.zip"))
-                  preferred = root / "ipa-forge-lite.zip"
+                  preferred = root / "IPAForgeLite-iOS.zip"
                   zip_path = preferred if preferred.is_file() else (zips[0] if zips else None)
                   if zip_path is None:
                       raise SystemExit(
-                          "ERROR: Neither pyproject.toml nor a source *.zip was found in repo root."
+                          "ERROR: Neither project.yml nor a source *.zip was found in repo root."
                       )
                   print(f"Extracting source archive: {zip_path.name}")
 
@@ -115,131 +102,39 @@ jobs:
                           with zf.open(info, "r") as src, target.open("wb") as dst:
                               shutil.copyfileobj(src, dst)
 
-          if not (root / "pyproject.toml").is_file():
-              raise SystemExit("ERROR: pyproject.toml still missing after auto-extract.")
-          print("Source tree ready.")
+          if not (root / "project.yml").is_file():
+              raise SystemExit("ERROR: project.yml still missing after auto-extract.")
+          print("iOS source tree ready.")
 
-      - name: Install package and dev dependencies
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned Release app
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          xcodebuild \
+            -project IPAForgeLite.xcodeproj \
+            -scheme IPAForgeLite \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
 
-      - name: Run tests
-        run: pytest -q
-
-      - name: Build single-file executable with PyInstaller
+      - name: Package IPA
         run: |
-          pyinstaller --onefile --name ipaforge src/ipaforge/__main__.py
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/IPAForgeLite.app build/ipa/Payload/
+          cd build/ipa
+          zip -r ../IPAForgeLite-unsigned.ipa Payload
 
-      - name: Upload executable artifact
+      - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
-          path: dist/${{ matrix.binary_name }}
-          if-no-files-found: error
-
-  pack-source:
-    name: Pack source ZIP
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Auto-extract source ZIP if needed
-        shell: python
-        run: |
-          import shutil
-          import zipfile
-          from pathlib import Path
-
-          root = Path(".").resolve()
-
-          if (root / "scripts" / "pack.py").is_file():
-              print("Found scripts/pack.py at repo root; skipping extraction.")
-          else:
-              nested = root / "ipa-forge-lite"
-              if (nested / "scripts" / "pack.py").is_file():
-                  print("Found source under ipa-forge-lite/; copying to repo root...")
-                  for item in nested.rglob("*"):
-                      if not item.is_file():
-                          continue
-                      rel = item.relative_to(nested)
-                      dest = root / rel
-                      if rel.parts[0] == ".github" and dest.exists():
-                          continue
-                      dest.parent.mkdir(parents=True, exist_ok=True)
-                      shutil.copy2(item, dest)
-              else:
-                  zips = sorted(root.glob("*.zip"))
-                  preferred = root / "ipa-forge-lite.zip"
-                  zip_path = preferred if preferred.is_file() else (zips[0] if zips else None)
-                  if zip_path is None:
-                      raise SystemExit(
-                          "ERROR: Neither scripts/pack.py nor a source *.zip was found in repo root."
-                      )
-                  print(f"Extracting source archive: {zip_path.name}")
-
-                  def validate_parts(raw_name: str) -> list[str]:
-                      norm = raw_name.replace("\\", "/")
-                      if "\x00" in norm:
-                          raise SystemExit(f"ERROR: null byte in zip entry: {raw_name!r}")
-                      if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()):
-                          raise SystemExit(f"ERROR: absolute path in zip entry: {raw_name!r}")
-                      parts = [p for p in norm.split("/") if p not in ("", ".")]
-                      if any(p == ".." for p in parts):
-                          raise SystemExit(f"ERROR: path traversal in zip entry: {raw_name!r}")
-                      return parts
-
-                  with zipfile.ZipFile(zip_path, "r") as zf:
-                      file_parts = []
-                      for entry in zf.namelist():
-                          if entry.endswith("/"):
-                              validate_parts(entry)
-                              continue
-                          parts = validate_parts(entry)
-                          if parts:
-                              file_parts.append(parts)
-
-                      top_dir = None
-                      if file_parts and not any(len(p) == 1 for p in file_parts):
-                          tops = {p[0] for p in file_parts}
-                          if len(tops) == 1:
-                              top_dir = next(iter(tops))
-                              print(f"Stripping single top-level directory: {top_dir}/")
-
-                      for info in zf.infolist():
-                          if info.is_dir() or info.filename.endswith("/"):
-                              continue
-                          parts = validate_parts(info.filename)
-                          if not parts:
-                              continue
-                          if top_dir is not None and parts[0] == top_dir:
-                              parts = parts[1:]
-                          if not parts:
-                              continue
-                          target = root.joinpath(*parts).resolve(strict=False)
-                          target.relative_to(root)
-                          if parts[0] == ".github" and target.exists():
-                              continue
-                          target.parent.mkdir(parents=True, exist_ok=True)
-                          with zf.open(info, "r") as src, target.open("wb") as dst:
-                              shutil.copyfileobj(src, dst)
-
-          if not (root / "scripts" / "pack.py").is_file():
-              raise SystemExit("ERROR: scripts/pack.py still missing after auto-extract.")
-          print("Source tree ready.")
-
-      - name: Run pack script
-        run: python scripts/pack.py
-
-      - name: Upload ipa-forge-lite.zip artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ipa-forge-lite-source
-          path: ipa-forge-lite.zip
+          name: IPAForgeLite-unsigned-ipa
+          path: build/IPAForgeLite-unsigned.ipa
           if-no-files-found: error
