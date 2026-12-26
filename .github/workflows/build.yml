@@ -1,4 +1,4 @@
-name: Build EggTool Dylib
+name: Build stz蛋辅 Dylib
 
 on:
   push:
@@ -67,14 +67,14 @@ jobs:
             exit 1
           fi
           echo "Found dylib: $DYLIB"
-          cp "$DYLIB" dist/EggTool.dylib
+          cp "$DYLIB" "dist/stz蛋辅.dylib"
           ls -lh dist
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
-          name: EggTool-dylib
-          path: ${{ steps.unzip.outputs.project_dir }}/dist/EggTool.dylib
+          name: stz蛋辅-dylib
+          path: ${{ steps.unzip.outputs.project_dir }}/dist/stz蛋辅.dylib
 
       - name: Upload deb artifact
         uses: actions/upload-artifact@v4
