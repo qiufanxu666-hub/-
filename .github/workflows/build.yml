@@ -1,140 +1,84 @@
-name: Build iOS IPA
+name: Build EggTool Dylib
 
 on:
-  workflow_dispatch:
   push:
-    branches:
-      - main
-    tags:
-      - "v*"
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
 
 jobs:
-  build-ipa:
-    name: Build unsigned IPA (macos-latest)
+  build:
     runs-on: macos-latest
-
     steps:
-      - name: Checkout repository
+      - name: Checkout project
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      - name: Unzip uploaded project zip
+        id: unzip
+        run: |
+          set -e
+          ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: 仓库根目录没有找到 zip 文件"
+            exit 1
+          fi
+          echo "Found zip: $ZIP_FILE"
+          rm -rf _src && mkdir -p _src
+          unzip -o "$ZIP_FILE" -d _src
+          MAKEFILE=$(find _src -maxdepth 4 -name Makefile | head -n 1)
+          if [ -z "$MAKEFILE" ]; then
+            echo "ERROR: zip 里没有找到 Makefile"
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$MAKEFILE")
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Project dir: $PROJECT_DIR"
+          ls -la "$PROJECT_DIR"
+
+      - name: Checkout Theos
+        uses: actions/checkout@v4
         with:
-          python-version: "3.11"
+          repository: theos/theos
+          ref: master
+          submodules: recursive
+          path: theos
 
-      - name: Auto-extract source ZIP if needed
-        shell: python
+      - name: Checkout iOS SDK
+        uses: actions/checkout@v4
+        with:
+          repository: theos/sdks
+          sparse-checkout: iPhoneOS16.5.sdk
+          path: theos/sdks
+
+      - name: Install dependencies
+        run: brew install make ldid xz dpkg
+
+      - name: Build
+        working-directory: ${{ steps.unzip.outputs.project_dir }}
+        env:
+          THEOS: ${{ github.workspace }}/theos
         run: |
-          import shutil
-          import zipfile
-          from pathlib import Path
+          set -e
+          gmake clean package FINALPACKAGE=1
+          mkdir -p dist
+          DYLIB=$(find .theos -name 'EggTool.dylib' -type f | head -n 1)
+          if [ -z "$DYLIB" ]; then
+            echo "ERROR: 没有生成 EggTool.dylib"
+            exit 1
+          fi
+          echo "Found dylib: $DYLIB"
+          cp "$DYLIB" dist/EggTool.dylib
+          ls -lh dist
 
-          root = Path(".").resolve()
-
-          if (root / "project.yml").is_file():
-              print("Found project.yml at repo root; skipping extraction.")
-          else:
-              nested = root / "IPAForgeLite-iOS"
-              if (nested / "project.yml").is_file():
-                  print("Found source under IPAForgeLite-iOS/; copying to repo root...")
-                  for item in nested.rglob("*"):
-                      if not item.is_file():
-                          continue
-                      rel = item.relative_to(nested)
-                      dest = root / rel
-                      if rel.parts[0] == ".github" and dest.exists():
-                          continue
-                      dest.parent.mkdir(parents=True, exist_ok=True)
-                      shutil.copy2(item, dest)
-              else:
-                  zips = sorted(root.glob("*.zip"))
-                  preferred = root / "IPAForgeLite-iOS.zip"
-                  zip_path = preferred if preferred.is_file() else (zips[0] if zips else None)
-                  if zip_path is None:
-                      raise SystemExit(
-                          "ERROR: Neither project.yml nor a source *.zip was found in repo root."
-                      )
-                  print(f"Extracting source archive: {zip_path.name}")
-
-                  def validate_parts(raw_name: str) -> list[str]:
-                      norm = raw_name.replace("\\", "/")
-                      if "\x00" in norm:
-                          raise SystemExit(f"ERROR: null byte in zip entry: {raw_name!r}")
-                      if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()):
-                          raise SystemExit(f"ERROR: absolute path in zip entry: {raw_name!r}")
-                      parts = [p for p in norm.split("/") if p not in ("", ".")]
-                      if any(p == ".." for p in parts):
-                          raise SystemExit(f"ERROR: path traversal in zip entry: {raw_name!r}")
-                      return parts
-
-                  with zipfile.ZipFile(zip_path, "r") as zf:
-                      file_parts = []
-                      for entry in zf.namelist():
-                          if entry.endswith("/"):
-                              validate_parts(entry)
-                              continue
-                          parts = validate_parts(entry)
-                          if parts:
-                              file_parts.append(parts)
-
-                      top_dir = None
-                      if file_parts and not any(len(p) == 1 for p in file_parts):
-                          tops = {p[0] for p in file_parts}
-                          if len(tops) == 1:
-                              top_dir = next(iter(tops))
-                              print(f"Stripping single top-level directory: {top_dir}/")
-
-                      for info in zf.infolist():
-                          if info.is_dir() or info.filename.endswith("/"):
-                              continue
-                          parts = validate_parts(info.filename)
-                          if not parts:
-                              continue
-                          if top_dir is not None and parts[0] == top_dir:
-                              parts = parts[1:]
-                          if not parts:
-                              continue
-                          target = root.joinpath(*parts).resolve(strict=False)
-                          target.relative_to(root)
-                          if parts[0] == ".github" and target.exists():
-                              continue
-                          target.parent.mkdir(parents=True, exist_ok=True)
-                          with zf.open(info, "r") as src, target.open("wb") as dst:
-                              shutil.copyfileobj(src, dst)
-
-          if not (root / "project.yml").is_file():
-              raise SystemExit("ERROR: project.yml still missing after auto-extract.")
-          print("iOS source tree ready.")
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate Xcode project
-        run: xcodegen generate
-
-      - name: Build unsigned Release app
-        run: |
-          xcodebuild \
-            -project IPAForgeLite.xcodeproj \
-            -scheme IPAForgeLite \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build/DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
-
-      - name: Package IPA
-        run: |
-          rm -rf build/ipa && mkdir -p build/ipa/Payload
-          cp -R build/DerivedData/Build/Products/Release-iphoneos/IPAForgeLite.app build/ipa/Payload/
-          cd build/ipa
-          zip -r ../IPAForgeLite-unsigned.ipa Payload
-
-      - name: Upload unsigned IPA artifact
+      - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IPAForgeLite-unsigned-ipa
-          path: build/IPAForgeLite-unsigned.ipa
-          if-no-files-found: error
+          name: EggTool-dylib
+          path: ${{ steps.unzip.outputs.project_dir }}/dist/EggTool.dylib
+
+      - name: Upload deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EggTool-deb
+          path: ${{ steps.unzip.outputs.project_dir }}/packages/*.deb
+          if-no-files-found: ignore
