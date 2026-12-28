@@ -1,4 +1,4 @@
-name: Build stz蛋辅 Dylib
+name: Build STZ商店 IPA
 
 on:
   push:
@@ -6,79 +6,133 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
-      - name: Checkout project
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Unzip uploaded project zip
-        id: unzip
+      - name: Locate project
+        id: locate
+        shell: bash
         run: |
-          set -e
-          ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1)
+          set -euo pipefail
+          if [ -f "project.yml" ]; then
+            echo "Project already at repository root"
+            echo "project_dir=$PWD" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ZIP_FILE="$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' | head -n 1 || true)"
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: 仓库根目录没有找到 zip 文件"
+            echo "ERROR: 仓库根目录没有 project.yml，也没有找到 zip 文件"
             exit 1
           fi
           echo "Found zip: $ZIP_FILE"
           rm -rf _src && mkdir -p _src
-          unzip -o "$ZIP_FILE" -d _src
-          MAKEFILE=$(find _src -maxdepth 4 -name Makefile | head -n 1)
-          if [ -z "$MAKEFILE" ]; then
-            echo "ERROR: zip 里没有找到 Makefile"
+          unzip -q -o "$ZIP_FILE" -d _src
+
+          SPEC="$(find _src -maxdepth 4 -name 'project.yml' | head -n 1 || true)"
+          if [ -z "$SPEC" ]; then
+            echo "ERROR: zip 内没有找到 project.yml"
             exit 1
           fi
-          PROJECT_DIR=$(dirname "$MAKEFILE")
+          PROJECT_DIR="$(cd "$(dirname "$SPEC")" && pwd)"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
           echo "Project dir: $PROJECT_DIR"
           ls -la "$PROJECT_DIR"
 
-      - name: Checkout Theos
-        uses: actions/checkout@v4
-        with:
-          repository: theos/theos
-          ref: master
-          submodules: recursive
-          path: theos
-
-      - name: Checkout iOS SDK
-        uses: actions/checkout@v4
-        with:
-          repository: theos/sdks
-          sparse-checkout: iPhoneOS16.5.sdk
-          path: theos/sdks
-
-      - name: Install dependencies
-        run: brew install make ldid xz dpkg
-
-      - name: Build
-        working-directory: ${{ steps.unzip.outputs.project_dir }}
-        env:
-          THEOS: ${{ github.workspace }}/theos
+      - name: Prepare Xcode tools
+        shell: bash
         run: |
-          set -e
-          gmake clean package FINALPACKAGE=1
-          mkdir -p dist
-          DYLIB=$(find .theos -name 'EggTool.dylib' -type f | head -n 1)
-          if [ -z "$DYLIB" ]; then
-            echo "ERROR: 没有生成 EggTool.dylib"
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          xcodebuild -version
+
+      - name: Generate Xcode project
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: xcodegen generate --spec project.yml
+
+      - name: Build unsigned apps (普通版 + 最高权限版)
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DERIVED="$RUNNER_TEMP/stz-derived"
+          rm -rf "$DERIVED"
+          set -o pipefail
+          for SCHEME in STZStore STZStorePrivileged; do
+            echo "===== Building $SCHEME ====="
+            xcodebuild \
+              -project STZStore.xcodeproj \
+              -scheme "$SCHEME" \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$DERIVED" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              DEVELOPMENT_TEAM="" \
+              build 2>&1 | tee "$RUNNER_TEMP/xcodebuild-$SCHEME.log"
+          done
+
+          APP_NORMAL="$DERIVED/Build/Products/Release-iphoneos/STZStore.app"
+          APP_PRIVILEGED="$DERIVED/Build/Products/Release-iphoneos/STZStorePrivileged.app"
+          if [ ! -d "$APP_NORMAL" ]; then
+            echo "ERROR: 没有生成 STZStore.app（普通版）"
             exit 1
           fi
-          echo "Found dylib: $DYLIB"
-          cp "$DYLIB" "dist/stz蛋辅.dylib"
+          if [ ! -d "$APP_PRIVILEGED" ]; then
+            echo "ERROR: 没有生成 STZStorePrivileged.app（最高权限版）"
+            exit 1
+          fi
+          echo "APP_NORMAL=$APP_NORMAL" >> "$GITHUB_ENV"
+          echo "APP_PRIVILEGED=$APP_PRIVILEGED" >> "$GITHUB_ENV"
+          ls -ld "$APP_NORMAL" "$APP_PRIVILEGED"
+
+      - name: Package two IPAs
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf Payload dist
+          mkdir -p dist
+          package_app() {
+            local APP_PATH="$1"
+            local BUNDLE_NAME="$2"
+            local IPA_NAME="$3"
+            rm -rf Payload
+            mkdir -p Payload
+            cp -R "$APP_PATH" "Payload/$BUNDLE_NAME.app"
+            zip -q -r -y "dist/$IPA_NAME" Payload
+            echo "Packaged: $IPA_NAME"
+            ls -lh "dist/$IPA_NAME"
+          }
+          package_app "$APP_NORMAL" "STZStore" "STZ商店-普通版.ipa"
+          package_app "$APP_PRIVILEGED" "STZStorePrivileged" "STZ商店-最高权限版.ipa"
+          rm -rf Payload
+          echo "DIST_DIR=$PWD/dist" >> "$GITHUB_ENV"
           ls -lh dist
 
-      - name: Upload dylib artifact
+      - name: Upload 普通版 IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: stz蛋辅-dylib
-          path: ${{ steps.unzip.outputs.project_dir }}/dist/stz蛋辅.dylib
+          name: STZ商店-普通版-IPA
+          path: ${{ env.DIST_DIR }}/STZ商店-普通版.ipa
+          if-no-files-found: error
 
-      - name: Upload deb artifact
+      - name: Upload 最高权限版 IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: EggTool-deb
-          path: ${{ steps.unzip.outputs.project_dir }}/packages/*.deb
-          if-no-files-found: ignore
+          name: STZ商店-最高权限版-IPA
+          path: ${{ env.DIST_DIR }}/STZ商店-最高权限版.ipa
+          if-no-files-found: error
