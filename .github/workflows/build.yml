@@ -1,138 +1,137 @@
-name: Build STZ商店 IPA
+name: Build NPKStudio
 
 on:
   push:
-    branches: [ main, master ]
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 45
+    name: Build unsigned IPA
+    runs-on: macos-14
+    timeout-minutes: 40
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Locate project
-        id: locate
+      - name: Extract project zip in repository
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f "project.yml" ]; then
-            echo "Project already at repository root"
-            echo "project_dir=$PWD" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          ZIP_LIST="$(mktemp)"
+          FOUND=""
 
-          ZIP_FILE="$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' | head -n 1 || true)"
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: 仓库根目录没有 project.yml，也没有找到 zip 文件"
+          while IFS= read -r -d '' z; do
+            if ! unzip -Z1 "$z" > "$ZIP_LIST" 2>/dev/null; then
+              echo "跳过无法读取的压缩包：$z"
+              continue
+            fi
+            if grep -qE '(^|/)project\.yml$' "$ZIP_LIST"; then
+              echo "发现项目压缩包：$z，开始解压..."
+              rm -rf .ci-src
+              mkdir -p .ci-src
+              unzip -q -o "$z" -d .ci-src
+
+              SRC=""
+              if [ -f ".ci-src/project.yml" ]; then
+                SRC=".ci-src"
+              else
+                PM="$(find .ci-src -maxdepth 3 -name project.yml -print -quit)"
+                if [ -n "$PM" ]; then
+                  SRC="$(dirname "$PM")"
+                fi
+              fi
+              if [ -n "$SRC" ] && [ -f "$SRC/project.yml" ] && [ -d "$SRC/NPKStudio" ]; then
+                echo "使用压缩包内的工程根目录：$SRC"
+                cp -a "$SRC"/. .
+                rm -rf .ci-src
+                FOUND=1
+                break
+              fi
+            fi
+          done < <(find . -maxdepth 3 -type f -iname '*.zip' -not -path './.git/*' -not -path './.ci-src/*' -print0)
+
+          rm -f "$ZIP_LIST"
+
+          if [ -n "$FOUND" ]; then
+            echo "已从仓库内的 ZIP 解压工程文件到仓库根目录。"
+          elif [ -f project.yml ]; then
+            echo "仓库内没有含 project.yml 的 ZIP，直接使用仓库根目录工程文件。"
+          else
+            echo "ERROR: 仓库根目录没有 project.yml，也没有找到包含 project.yml 的 ZIP 压缩包。"
             exit 1
           fi
-          echo "Found zip: $ZIP_FILE"
-          rm -rf _src && mkdir -p _src
-          unzip -q -o "$ZIP_FILE" -d _src
 
-          SPEC="$(find _src -maxdepth 4 -name 'project.yml' | head -n 1 || true)"
-          if [ -z "$SPEC" ]; then
-            echo "ERROR: zip 内没有找到 project.yml"
+          if [ ! -f project.yml ] || [ ! -d NPKStudio ]; then
+            echo "ERROR: 解压后仍缺少 project.yml 或 NPKStudio 目录。"
             exit 1
           fi
-          PROJECT_DIR="$(cd "$(dirname "$SPEC")" && pwd)"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Project dir: $PROJECT_DIR"
-          ls -la "$PROJECT_DIR"
+          ls -la
 
-      - name: Prepare Xcode tools
-        shell: bash
+      - name: Show Xcode version
         run: |
-          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
           fi
           xcodegen --version
-          xcodebuild -version
 
       - name: Generate Xcode project
-        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: xcodegen generate --spec project.yml
 
-      - name: Build unsigned apps (普通版 + 最高权限版)
-        working-directory: ${{ steps.locate.outputs.project_dir }}
-        shell: bash
+      - name: Build app (iphoneos, unsigned)
         run: |
-          set -euo pipefail
-          DERIVED="$RUNNER_TEMP/stz-derived"
-          rm -rf "$DERIVED"
           set -o pipefail
-          for SCHEME in STZStore STZStorePrivileged; do
-            echo "===== Building $SCHEME ====="
-            xcodebuild \
-              -project STZStore.xcodeproj \
-              -scheme "$SCHEME" \
-              -configuration Release \
-              -sdk iphoneos \
-              -destination 'generic/platform=iOS' \
-              -derivedDataPath "$DERIVED" \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY="" \
-              DEVELOPMENT_TEAM="" \
-              build 2>&1 | tee "$RUNNER_TEMP/xcodebuild-$SCHEME.log"
-          done
+          xcodebuild \
+            -project NPKStudio.xcodeproj \
+            -scheme NPKStudio \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build | tee xcodebuild.log
 
-          APP_NORMAL="$DERIVED/Build/Products/Release-iphoneos/STZStore.app"
-          APP_PRIVILEGED="$DERIVED/Build/Products/Release-iphoneos/STZStorePrivileged.app"
-          if [ ! -d "$APP_NORMAL" ]; then
-            echo "ERROR: 没有生成 STZStore.app（普通版）"
-            exit 1
-          fi
-          if [ ! -d "$APP_PRIVILEGED" ]; then
-            echo "ERROR: 没有生成 STZStorePrivileged.app（最高权限版）"
-            exit 1
-          fi
-          echo "APP_NORMAL=$APP_NORMAL" >> "$GITHUB_ENV"
-          echo "APP_PRIVILEGED=$APP_PRIVILEGED" >> "$GITHUB_ENV"
-          ls -ld "$APP_NORMAL" "$APP_PRIVILEGED"
-
-      - name: Package two IPAs
-        working-directory: ${{ steps.locate.outputs.project_dir }}
-        shell: bash
+      - name: Package unsigned IPA
         run: |
           set -euo pipefail
-          rm -rf Payload dist
-          mkdir -p dist
-          package_app() {
-            local APP_PATH="$1"
-            local BUNDLE_NAME="$2"
-            local IPA_NAME="$3"
-            rm -rf Payload
-            mkdir -p Payload
-            cp -R "$APP_PATH" "Payload/$BUNDLE_NAME.app"
-            zip -q -r -y "dist/$IPA_NAME" Payload
-            echo "Packaged: $IPA_NAME"
-            ls -lh "dist/$IPA_NAME"
-          }
-          package_app "$APP_NORMAL" "STZStore" "STZ商店-普通版.ipa"
-          package_app "$APP_PRIVILEGED" "STZStorePrivileged" "STZ商店-最高权限版.ipa"
-          rm -rf Payload
-          echo "DIST_DIR=$PWD/dist" >> "$GITHUB_ENV"
-          ls -lh dist
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "NPKStudio.app" -print -quit)
+          if [ -z "$APP_PATH" ]; then
+            echo "NPKStudio.app not found"
+            exit 1
+          fi
+          echo "App path: $APP_PATH"
+          rm -rf Payload NPKStudio-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry NPKStudio-unsigned.ipa Payload
+          ls -lh NPKStudio-unsigned.ipa
+          shasum -a 256 NPKStudio-unsigned.ipa || true
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist" || true
 
-      - name: Upload 普通版 IPA artifact
+      - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: STZ商店-普通版-IPA
-          path: ${{ env.DIST_DIR }}/STZ商店-普通版.ipa
+          name: NPKStudio-unsigned-ipa
+          path: NPKStudio-unsigned.ipa
           if-no-files-found: error
+          retention-days: 30
 
-      - name: Upload 最高权限版 IPA artifact
+      - name: Upload build log
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: STZ商店-最高权限版-IPA
-          path: ${{ env.DIST_DIR }}/STZ商店-最高权限版.ipa
-          if-no-files-found: error
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 14
