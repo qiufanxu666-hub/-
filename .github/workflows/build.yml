@@ -26,28 +26,28 @@ jobs:
           FOUND=""
 
           while IFS= read -r -d '' z; do
-            if ! unzip -Z1 "$z" > "$ZIP_LIST" 2>/dev/null; then
-              echo "跳过无法读取的压缩包：$z"
+            if ! unzip -Z1 "${z}" > "${ZIP_LIST}" 2>/dev/null; then
+              echo "跳过无法读取的压缩包：${z}"
               continue
             fi
-            if grep -qE '(^|/)project\.yml$' "$ZIP_LIST"; then
-              echo "发现项目压缩包：$z，开始解压..."
+            if grep -qE '(^|/)project\.yml$' "${ZIP_LIST}"; then
+              echo "发现项目压缩包：${z}，开始解压..."
               rm -rf .ci-src
               mkdir -p .ci-src
-              unzip -q -o "$z" -d .ci-src
+              unzip -q -o "${z}" -d .ci-src
 
               SRC=""
               if [ -f ".ci-src/project.yml" ]; then
                 SRC=".ci-src"
               else
                 PM="$(find .ci-src -maxdepth 3 -name project.yml -print -quit)"
-                if [ -n "$PM" ]; then
-                  SRC="$(dirname "$PM")"
+                if [ -n "${PM}" ]; then
+                  SRC="$(dirname "${PM}")"
                 fi
               fi
-              if [ -n "$SRC" ] && [ -f "$SRC/project.yml" ] && [ -d "$SRC/NPKStudio" ]; then
-                echo "使用压缩包内的工程根目录：$SRC"
-                cp -a "$SRC"/. .
+              if [ -n "${SRC}" ] && [ -f "${SRC}/project.yml" ] && [ -d "${SRC}/NPKStudio" ]; then
+                echo "使用压缩包内的工程根目录：${SRC}"
+                cp -a "${SRC}"/. .
                 rm -rf .ci-src
                 FOUND=1
                 break
@@ -55,9 +55,9 @@ jobs:
             fi
           done < <(find . -maxdepth 3 -type f -iname '*.zip' -not -path './.git/*' -not -path './.ci-src/*' -print0)
 
-          rm -f "$ZIP_LIST"
+          rm -f "${ZIP_LIST}"
 
-          if [ -n "$FOUND" ]; then
+          if [ -n "${FOUND}" ]; then
             echo "已从仓库内的 ZIP 解压工程文件到仓库根目录。"
           elif [ -f project.yml ]; then
             echo "仓库内没有含 project.yml 的 ZIP，直接使用仓库根目录工程文件。"
